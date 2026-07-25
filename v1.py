@@ -133,6 +133,16 @@ def _is_assy(prod):
 def _is_wago(prod):
     return _contains(_code(prod), 'wago') or _contains(_name(prod), 'wago')
 
+def _is_sortie_speciale(prod):
+    """Sorties de type connecteur/diviseur DUPONT (DIV-DUPONT-3/6, CON-DUPONT-FEM, ...)."""
+    code = _lower(_code(prod))
+    name = _lower(_name(prod))
+    if 'div-dupont' in code or 'div-dupont' in name:
+        return True
+    if 'dupont-fem' in code or 'dupont-fem' in name:
+        return True
+    return False
+
 def _is_cord(prod):
     return _contains(_code(prod), 'cord') or _contains(_name(prod), 'cord')
 
@@ -405,6 +415,7 @@ def _init_group_data():
         'code_embout_standard': '',
         'quantite_embout': '',
         'wago': '',
+        'sortie_special': '',
         'cord': '',
         'assemblage': '',
         'debug_lines': [],
@@ -423,6 +434,9 @@ def _apply_simple_product_to_group(prod, qty, group_data, source_label):
 
     if _is_wago(prod) and not group_data['wago']:
         group_data['wago'] = std_code or name
+
+    if _is_sortie_speciale(prod) and not group_data['sortie_special']:
+        group_data['sortie_special'] = std_code or name
 
     if _is_cord(prod) and not group_data['cord']:
         group_data['cord'] = std_code or name
@@ -475,6 +489,9 @@ def _apply_bom_product_to_group(line, group_data):
 
         if _is_wago(comp_prod) and not group_data['wago']:
             group_data['wago'] = comp_code or comp_name
+
+        if _is_sortie_speciale(comp_prod) and not group_data['sortie_special']:
+            group_data['sortie_special'] = comp_code or comp_name
 
         if _is_cord(comp_prod) and not group_data['cord']:
             group_data['cord'] = comp_code or comp_name
@@ -598,6 +615,29 @@ def _build_driver_connector_line(driver_code, cord_code):
     txt += ' / WAGO-1+1'
     return txt
 
+def _build_sortie_line(group_data):
+    """
+    Construit la ligne de sortie du transformateur gradable universel :
+    - sortie WAGO classique (2,3,5,10,1+1)          -> code wago réduit
+    - nouvelle sortie DIV-DUPONT / CON-DUPONT-FEM    -> 'WAGO-221-2 / <option>'
+    - rien de trouvé                                 -> 'WAGO-...'
+    """
+    if group_data['sortie_special']:
+        return 'WAGO-221-2 / ' + group_data['sortie_special']
+    if group_data['wago']:
+        return _reduce_wago_code(group_data['wago'])
+    return 'WAGO-...'
+
+def _build_boitier_line(cord_code):
+    """
+    Construit la ligne boîtier pour le transformateur direct.
+    Le cordon (s'il existe) est accolé sur la même ligne.
+    """
+    txt = 'BOITIER-TRANS-DIR-200/350'
+    if cord_code:
+        txt += ' / ' + cord_code
+    return txt
+
 def _fmt_qty(value, default_text='...'):
     if value in [False, None, '']:
         return default_text
@@ -651,6 +691,38 @@ def _build_dash_label_lines_moulure(sections):
             lines.append(sec)
     return lines
 
+def _build_driver_label_lines(group_data):
+    """
+    Génère les lignes d'étiquette spécifiques au transformateur (CAS 4).
+    Retourne None si le code driver ne correspond à aucun modèle connu,
+    afin de laisser le fallback (moulure/ruban) prendre le relai.
+    """
+    code_driver = group_data['code_driver_standard']
+    qty_driver = group_data['quantite_driver']
+    cord_code = group_data['cord']
+    assemblage = group_data['assemblage']
+
+    lines = []
+    if assemblage == 'Oui':
+        lines.append('ASSEMBLAGE COMPLET')
+
+    if 'TRANS-GRAD-UNI' in code_driver:
+        qty_txt = _fmt_qty(qty_driver, '1')
+        lines.append(qty_txt + ' X ' + code_driver)
+        lines.append(_build_driver_connector_line(code_driver, cord_code))
+        lines.append(_build_sortie_line(group_data))
+        return lines
+
+    if 'TRANS-DIR' in code_driver:
+        qty_txt = _fmt_qty(qty_driver, '1')
+        lines.append(qty_txt + ' X ' + code_driver)
+        lines.append(_build_boitier_line(cord_code))
+        if group_data['sortie_special']:
+            lines.append(group_data['sortie_special'])
+        return lines
+
+    return None
+
 def _build_label_text(group_data, batch_lines):
     code_moul = group_data['code_moulure_standard']
     code_moul_red = group_data['code_moulure_reduit']
@@ -659,38 +731,18 @@ def _build_label_text(group_data, batch_lines):
     code_led = group_data['code_led_standard']
     code_led_red = group_data['code_led_reduit']
     code_driver = group_data['code_driver_standard']
-    qty_driver = group_data['quantite_driver']
     qty_embout = group_data['quantite_embout']
-    cord_code = group_data['cord']
-    wago_code = group_data['wago']
     assemblage = group_data['assemblage']
     bouchon = _bouchon_text(group_data, batch_lines)
     fil_inches = _to_inches_text(group_data['quantite_fil'])
 
-    lines = []
-
-    # CAS 4 : DRIVER
+    # CAS 4 : DRIVER (transformateur)
     if code_driver:
-        if assemblage == 'Oui':
-            lines.append('ASSEMBLAGE COMPLET')
+        driver_lines = _build_driver_label_lines(group_data)
+        if driver_lines is not None:
+            return '\n'.join(driver_lines)
 
-        if 'TRANS-GRAD-UNI' in code_driver:
-            qty_txt = _fmt_qty(qty_driver, '1')
-            lines.append(qty_txt + ' X ' + code_driver)
-            lines.append(_build_driver_connector_line(code_driver, cord_code))
-            if wago_code:
-                lines.append(_reduce_wago_code(wago_code))
-            else:
-                lines.append('WAGO-...')
-            return '\n'.join(lines)
-
-        if 'TRANS-DIR' in code_driver:
-            qty_txt = _fmt_qty(qty_driver, '1')
-            lines.append(qty_txt + ' X ' + code_driver)
-            lines.append('BOITIER-TRANS-DIR-200/350')
-            if cord_code:
-                lines.append(cord_code)
-            return '\n'.join(lines)
+    lines = []
 
     # CAS 1 : RUBAN SEUL
     if not code_moul and code_led:
@@ -735,7 +787,7 @@ def _build_label_text_from_existing_dash_note(group_data, existing_note_text, ba
 
     lines = []
 
-    # DRIVER : inchangé
+    # DRIVER : inchangé (les notes en tirets ne s'appliquent pas aux transformateurs)
     if group_data['code_driver_standard']:
         return _build_label_text(group_data, batch_lines)
 
