@@ -1,4 +1,14 @@
 # ============================================================
+# GÉNÉRATION D'ÉTIQUETTES — SALE ORDER (Odoo 18)
+# Version 2 — deux correctifs :
+#   [FIX 1] Recherche de nomenclature consciente de la société
+#           (utilise mrp.bom._bom_find avec company_id du devis)
+#   [FIX 2] Sémantique correcte des filtres "Appliquer aux variantes"
+#           OU à l'intérieur d'un même attribut, ET entre attributs
+# ============================================================
+
+
+# ============================================================
 # SOUS-FONCTION 1 : trouver les lignes du lot
 # ============================================================
 
@@ -331,19 +341,158 @@ def _get_assemblage_value(options):
         return 'Non'
     return ''
 
-def _bom_for_product(prod):
-    bom = env['mrp.bom'].search([('product_id', '=', prod.id)], limit=1)
+
+# ============================================================
+# [FIX 1] RECHERCHE DE NOMENCLATURE CONSCIENTE DE LA SOCIÉTÉ
+# ============================================================
+
+def _bom_for_product_fallback(prod, company):
+    """
+    Filet de sécurité si _bom_find n'est pas disponible.
+    Contrairement à l'ancienne version :
+      - filtre explicitement sur la société (ou les BoM partagées)
+      - ordre explicite 'sequence, id' => comportement déterministe
+    """
+    company_ids = [False]
+    if company:
+        company_ids.append(company.id)
+
+    # 1) BoM spécifique à la variante
+    bom = env['mrp.bom'].search([
+        ('product_id', '=', prod.id),
+        ('company_id', 'in', company_ids),
+    ], order='sequence, id', limit=1)
     if bom:
         return bom
-    bom = env['mrp.bom'].search([
-        ('product_tmpl_id', '=', prod.product_tmpl_id.id),
-        ('product_id', '=', False)
-    ], limit=1)
-    return bom
 
-def _get_bom_components_for_line(line):
+    # 2) BoM du template
+    return env['mrp.bom'].search([
+        ('product_tmpl_id', '=', prod.product_tmpl_id.id),
+        ('product_id', '=', False),
+        ('company_id', 'in', company_ids),
+    ], order='sequence, id', limit=1)
+
+def _bom_for_product(prod, company=False):
+    """
+    Utilise la méthode native Odoo _bom_find : elle gère correctement
+    la société, la priorité variante > template, la séquence et l'archivage.
+    """
+    company_id = company and company.id or False
+    try:
+        boms = env['mrp.bom']._bom_find(prod, company_id=company_id)
+        bom = boms.get(prod)
+        if bom:
+            return bom
+        return env['mrp.bom']
+    except Exception:
+        return _bom_for_product_fallback(prod, company)
+
+def _count_boms_for_product(prod, company=False):
+    """Détection d'un doublon de nomenclature (alerte de diagnostic)."""
+    company_ids = [False]
+    if company:
+        company_ids.append(company.id)
+    return env['mrp.bom'].search_count([
+        ('product_tmpl_id', '=', prod.product_tmpl_id.id),
+        ('company_id', 'in', company_ids),
+    ])
+
+
+# ============================================================
+# [FIX 2] SÉMANTIQUE DES FILTRES "APPLIQUER AUX VARIANTES"
+#   OU à l'intérieur d'un même attribut, ET entre attributs
+# ============================================================
+
+def _selected_values_by_attribute(selected_options):
+    """
+    { 'puissance': ['200w'], 'longueur de fil': ["cord 6'"], 'sortie wago': ['10'] }
+    """
+    mapping = {}
+    for opt in selected_options:
+        attr = _lower(opt['attribute'])
+        val = _lower(opt['value'])
+        if not attr or not val:
+            continue
+        if attr not in mapping:
+            mapping[attr] = []
+        if val not in mapping[attr]:
+            mapping[attr].append(val)
+    return mapping
+
+def _all_selected_values(selected_by_attr):
+    flat = []
+    for attr in selected_by_attr:
+        for val in selected_by_attr[attr]:
+            if val not in flat:
+                flat.append(val)
+    return flat
+
+def _bom_line_required_values(bom_line):
+    """
+    Regroupe les valeurs du filtre de la ligne de BoM par nom d'attribut.
+    Les valeurs dont l'attribut est introuvable (PTAV orphelin) sont
+    placées sous la clé spéciale '' pour être évaluées de façon permissive.
+    """
+    required = {}
+    for v in bom_line.bom_product_template_attribute_value_ids:
+        attr = ''
+        val = ''
+
+        if v.attribute_line_id and v.attribute_line_id.attribute_id:
+            attr = _lower(v.attribute_line_id.attribute_id.name)
+        elif v.product_attribute_value_id and v.product_attribute_value_id.attribute_id:
+            # Repli : le PTAV a perdu son attribute_line_id
+            attr = _lower(v.product_attribute_value_id.attribute_id.name)
+
+        if v.product_attribute_value_id:
+            val = _lower(v.product_attribute_value_id.name)
+        else:
+            val = _lower(v.name)
+
+        if not val:
+            continue
+
+        if attr not in required:
+            required[attr] = []
+        if val not in required[attr]:
+            required[attr].append(val)
+
+    return required
+
+def _bom_line_matches_selection(bom_line, selected_by_attr, flat_selected):
+    """
+    Aucune valeur de filtre  -> ligne toujours incluse
+    Pour chaque attribut du filtre : au moins UNE de ses valeurs doit
+    faire partie des valeurs sélectionnées pour cet attribut (OU).
+    Tous les attributs du filtre doivent être satisfaits (ET).
+    """
+    required = _bom_line_required_values(bom_line)
+    if not required:
+        return True
+
+    for attr in required:
+        allowed = required[attr]
+
+        if attr:
+            chosen = selected_by_attr.get(attr, [])
+        else:
+            # Attribut non résolu : on compare à l'ensemble des valeurs choisies
+            chosen = flat_selected
+
+        matched = False
+        for c in chosen:
+            if c in allowed:
+                matched = True
+                break
+
+        if not matched:
+            return False
+
+    return True
+
+def _get_bom_components_for_line(line, company=False):
     product = line.product_id
-    bom = _bom_for_product(product)
+    bom = _bom_for_product(product, company)
 
     line_option_data = _get_line_selected_options(line)
     selected_options = line_option_data['options']
@@ -355,42 +504,30 @@ def _get_bom_components_for_line(line):
             'options': selected_options,
         }
 
-    selected_pairs = []
-    for opt in selected_options:
-        attr = (opt['attribute'] or '').lower().strip()
-        val = (opt['value'] or '').lower().strip()
-        if attr and val:
-            selected_pairs.append((attr, val))
+    selected_by_attr = _selected_values_by_attribute(selected_options)
+    flat_selected = _all_selected_values(selected_by_attr)
 
     components = []
+    excluded = []
 
     for bom_line in bom.bom_line_ids:
-        if not bom_line.bom_product_template_attribute_value_ids:
-            include_line = True
-        else:
-            include_line = True
-            for v in bom_line.bom_product_template_attribute_value_ids:
-                bom_attr = ''
-                bom_val = ''
-                if v.attribute_line_id and v.attribute_line_id.attribute_id:
-                    bom_attr = v.attribute_line_id.attribute_id.name.lower().strip()
-                if v.product_attribute_value_id:
-                    bom_val = v.product_attribute_value_id.name.lower().strip()
-                if (bom_attr, bom_val) not in selected_pairs:
-                    include_line = False
-                    break
+        if not bom_line.product_id:
+            continue
 
-        if include_line and bom_line.product_id:
+        if _bom_line_matches_selection(bom_line, selected_by_attr, flat_selected):
             components.append({
                 'product': bom_line.product_id,
                 'qty': bom_line.product_qty,
                 'uom': bom_line.product_uom_id.name if bom_line.product_uom_id else '',
             })
+        else:
+            excluded.append(_code(bom_line.product_id) or _name(bom_line.product_id))
 
     return {
         'bom': bom,
         'components': components,
         'options': selected_options,
+        'excluded': excluded,
     }
 
 
@@ -419,6 +556,7 @@ def _init_group_data():
         'cord': '',
         'assemblage': '',
         'debug_lines': [],
+        'warnings': [],
     }
 
 def _apply_simple_product_to_group(prod, qty, group_data, source_label):
@@ -466,12 +604,24 @@ def _apply_simple_product_to_group(prod, qty, group_data, source_label):
         group_data['code_driver_reduit'] = std_code
         group_data['quantite_driver'] = qty
 
-def _apply_bom_product_to_group(line, group_data):
+def _apply_bom_product_to_group(line, group_data, company=False):
     line_qty = line.product_uom_qty
 
-    bom_data = _get_bom_components_for_line(line)
+    bom_data = _get_bom_components_for_line(line, company)
     components = bom_data['components']
     options = bom_data['options']
+    bom = bom_data['bom']
+
+    # Traçabilité (auparavant absente pour les produits avec BoM)
+    group_data['debug_lines'].append(
+        'BoM ' + ((bom and bom.display_name) or '(aucune)')
+        + ' | société ' + ((bom and bom.company_id and bom.company_id.name) or 'partagée')
+        + ' | ' + str(len(components)) + ' composant(s) retenu(s)'
+    )
+    for comp in components:
+        group_data['debug_lines'].append(
+            '   + ' + (_code(comp['product']) or _name(comp['product'])) + ' | Qté ' + str(comp['qty'])
+        )
 
     longueur_fil = _find_option_value_multi(options, ['longueur de fil', 'wire length'])
     if longueur_fil:
@@ -522,7 +672,7 @@ def _apply_bom_product_to_group(line, group_data):
             group_data['code_driver_reduit'] = comp_code
             group_data['quantite_driver'] = comp_qty * line_qty
 
-def _analyze_group(batch_lines):
+def _analyze_group(batch_lines, company=False):
     group_data = _init_group_data()
 
     for line in batch_lines:
@@ -533,9 +683,14 @@ def _analyze_group(batch_lines):
             continue
 
         # Priorité à la BoM — si une BoM existe, descendre dans les composants
-        bom = _bom_for_product(prod)
+        bom = _bom_for_product(prod, company)
         if bom:
-            _apply_bom_product_to_group(line, group_data)
+            # Alerte si plusieurs nomenclatures visibles pour ce produit
+            if _count_boms_for_product(prod, company) > 1:
+                msg = 'Plusieurs nomenclatures actives pour ' + (_code(prod) or _name(prod))
+                if msg not in group_data['warnings']:
+                    group_data['warnings'].append(msg)
+            _apply_bom_product_to_group(line, group_data, company)
         else:
             _apply_simple_product_to_group(prod, qty, group_data, 'Ligne simple')
 
@@ -902,11 +1057,20 @@ for order in orders:
         )
         continue
 
-    group_data = _analyze_group(batch_lines)
+    # [FIX 1] la société du devis pilote la recherche de nomenclature
+    group_data = _analyze_group(batch_lines, order.company_id)
     note_line = _replace_or_create_note_after_batch(order, batch_lines, group_data)
 
+    body = "<b>Étiquette générée</b><br/><pre>%s</pre>" % ((note_line and note_line.name) or '')
+
+    if group_data['warnings']:
+        body += "<br/><b>Avertissements :</b><ul>"
+        for w in group_data['warnings']:
+            body += "<li>%s</li>" % w
+        body += "</ul>"
+
     order.message_post(
-        body="<b>Étiquette générée</b><br/><pre>%s</pre>" % ((note_line and note_line.name) or ''),
+        body=body,
         body_is_html=True,
         message_type='comment',
         subtype_xmlid='mail.mt_note',
